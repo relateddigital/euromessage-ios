@@ -158,6 +158,7 @@ public class Euromsg {
         }
         
         reportPreviousUnfinishedNSERun()
+        EMPushImageLogger.flushPending()
 
         if let userInfo = launchOptions?[UIA.LaunchOptionsKey.remoteNotification] as? [String: Any] {
             Euromsg.handlePush(pushDictionary: userInfo)
@@ -171,7 +172,14 @@ public class Euromsg {
         let lastRun = EMUserDefaultsUtils.retrieveNSERun()
         let stage = lastRun?["stage"] as? String ?? "unknown"
         let pushId = lastRun?["pushId"] as? String ?? "unknown"
-        Euromsg.pushError("NSE serviceExtensionTimeWillExpire fired: ~30s budget exhausted before contentHandler. lastStage: \(stage), pushId: \(pushId). Push shown with original content.")
+        if stage == "downloadStarted" {
+            let elapsed = Int((Date().timeIntervalSince1970 - (lastRun?["startedAt"] as? Double ?? 0)) * 1000)
+            EMPushImageLogger.report(.network, reason: "extension time expired while downloading the image",
+                                     url: lastRun?["detail"] as? String, pushId: pushId,
+                                     details: [("elapsedSinceExtensionStartMs", "\(elapsed)")])
+        } else {
+            Euromsg.pushError("NSE serviceExtensionTimeWillExpire fired: ~30s budget exhausted before contentHandler. lastStage: \(stage), pushId: \(pushId). Push shown with original content.")
+        }
         EMUserDefaultsUtils.markNSEStage("timedOut")
         if let content = bestAttemptContent, let handler = contentHandler {
             handler(content)
@@ -196,6 +204,12 @@ public class Euromsg {
         let pushId = run["pushId"] as? String ?? "unknown"
         let detail = run["detail"] as? String
         let startedAt = EMTools.formatDate(Date(timeIntervalSince1970: startedAtTs))
+        if stage == "downloadStarted" {
+            EMPushImageLogger.report(.unknown, reason: "extension was terminated while downloading the image (crash or 30s limit without serviceExtensionTimeWillExpire)",
+                                     url: detail, pushId: pushId, details: [("startedAt", startedAt)])
+            EMUserDefaultsUtils.clearNSERun()
+            return
+        }
         Euromsg.pushError("Previous NSE run did NOT complete (timed out, crashed or was killed before logging). lastStage: \(stage), pushId: \(pushId), startedAt: \(startedAt)\(detail != nil ? ", detail: \(detail!)" : "")")
         EMUserDefaultsUtils.clearNSERun()
     }
@@ -934,12 +948,24 @@ extension Euromsg {
     }
     
     public static func sendGraylogMessage(logLevel: String, logMessage: String, _ path: String = #file, _ function: String = #function, _ line: Int = #line) {
-        guard let shared = getShared() else { return }
+        let file = path.components(separatedBy: "/").last ?? path
+        sendGraylogMessage(logLevel: logLevel, logMessage: logMessage, logPlace: "\(file)/\(function)/\(line)", completion: nil)
+    }
+
+    /// `completion` receives true when the message no longer needs to be sent:
+    /// Graylog accepted it or remote config disabled logging.
+    internal static func sendGraylogMessage(logLevel: String, logMessage: String, logPlace: String,
+                                            completion: ((Bool) -> Void)?) {
+        guard let shared = getShared() else {
+            completion?(false)
+            return
+        }
         let currentDataSource = Euromsg.getSubscription().appKey ?? ""
         shouldSendLog(dataSource: currentDataSource) { shouldLog in
             // shouldSendLog asenkron olduğu için completion handler içinde devam ediyoruz
             if !shouldLog {
                 EMLog.info("Skipping Graylog message due to remote configuration: \(logMessage)")
+                completion?(true)
                 return // Log gönderme işlemini atla
             }
             // EMGraylogRequest is a struct — copy under the lock, never force-unwrap.
@@ -948,17 +974,26 @@ extension Euromsg {
             shared.readWriteLock.read {
                 emGraylogRequest = shared.graylog
             }
-            guard var request = emGraylogRequest else { return }
+            guard var request = emGraylogRequest else {
+                completion?(false)
+                return
+            }
             request.logLevel = logLevel
             request.logMessage = logMessage
-            
-            if let file = path.components(separatedBy: "/").last {
-                request.logPlace = "\(file)/\(function)/\(line)"
-            } else {
-                request.logPlace = "\(path)/\(function)/\(line)"
+            request.logPlace = logPlace
+
+            guard let api = shared.euromsgAPI else {
+                completion?(false)
+                return
             }
-            
-            shared.euromsgAPI?.request(requestModel: request, retry: 3, completion: shared.sendGraylogMessageHandler)
+            api.request(requestModel: request, retry: 3) { (result: Result<EMResponse?, EuromsgAPIError>) in
+                shared.sendGraylogMessageHandler(result: result)
+                if case .success = result {
+                    completion?(true)
+                } else {
+                    completion?(false)
+                }
+            }
         }
     }
     

@@ -14,6 +14,7 @@ class EMUNNotificationServiceExtensionHandler {
     public static func didReceive(_ bestAttemptContent: UNMutableNotificationContent?
                                   , withContentHandler contentHandler:  @escaping (UNNotificationContent) -> Void) {
 
+        EMPushImageLogger.startNetworkMonitor()
         Euromsg.pushTrace("NSE didReceive started. sdkVersion: \(EMKey.sdkVersion), sharedConfigured: \(Euromsg.shared != nil), diagnostics: \(Euromsg.pushDiagnosticsEnabled)")
         EMUserDefaultsUtils.markNSEStage("started")
 
@@ -117,7 +118,8 @@ class EMUNNotificationServiceExtensionHandler {
                 return
             }
             guard let mediaUrl = URL(string: attachmentMedia) else {
-                Euromsg.pushError("NSE mediaUrl is not a valid URL: '\(attachmentMedia)' (whitespace or non-encoded characters?), push shown WITHOUT image")
+                EMPushImageLogger.report(.content, reason: "mediaUrl is not a valid URL (whitespace or non-encoded characters?)",
+                                         url: attachmentMedia, pushId: pushDetail.pushId)
                 contentHandler(modifiedBestAttemptContent)
                 return
             }
@@ -125,7 +127,7 @@ class EMUNNotificationServiceExtensionHandler {
                 Euromsg.pushWarning("NSE mediaUrl scheme is '\(mediaUrl.scheme ?? "nil")', ATS may block non-HTTPS downloads in the extension: \(attachmentMedia)")
             }
             EMUserDefaultsUtils.markNSEStage("downloadStarted", pushId: pushDetail.pushId, detail: attachmentMedia)
-            loadAttachments(mediaUrl: mediaUrl, modifiedBestAttemptContent: modifiedBestAttemptContent, withContentHandler: contentHandler)
+            loadAttachments(mediaUrl: mediaUrl, modifiedBestAttemptContent: modifiedBestAttemptContent, withContentHandler: contentHandler, pushId: pushDetail.pushId)
         } else if pushDetail.pushType == "Text" && pushDetail.actions?.count ?? 0 > 0 {
             // Intentional dummy download: gives iOS time to register the action
             // category before the notification is presented.
@@ -184,19 +186,27 @@ class EMUNNotificationServiceExtensionHandler {
     static func loadAttachments(mediaUrl: URL,
                                 modifiedBestAttemptContent: UNMutableNotificationContent,
                                 withContentHandler contentHandler:  @escaping (UNNotificationContent) -> Void,
-                                expectAttachment: Bool = true) {
+                                expectAttachment: Bool = true,
+                                pushId: String? = nil) {
         if expectAttachment {
             Euromsg.pushTrace("NSE attachment download starting: \(mediaUrl.absoluteString)")
         }
         let startTime = Date()
-        let session = URLSession(configuration: .default)
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForResource = EMPushImageLogger.downloadTimeout
+        let session = URLSession(configuration: configuration)
         session.downloadTask(
             with: mediaUrl,
             completionHandler: { temporaryLocation, response, error in
-                let elapsed = String(format: "%.2f", Date().timeIntervalSince(startTime))
+                let elapsedMs = Int(Date().timeIntervalSince(startTime) * 1000)
+                let urlString = mediaUrl.absoluteString
+                let report = { (category: EMPushImageLogger.Category, reason: String, details: [(String, String)]) in
+                    EMPushImageLogger.report(category, reason: reason, url: urlString, pushId: pushId,
+                                             details: details + [("elapsedMs", "\(elapsedMs)")])
+                }
                 if let err = error {
                     if expectAttachment {
-                        Euromsg.pushError("NSE attachment download FAILED after \(elapsed)s: \(err.localizedDescription), URL: \(mediaUrl.absoluteString), push shown WITHOUT image")
+                        report(EMPushImageLogger.category(for: err), "download failed", EMPushImageLogger.errorDetails(err))
                     }
                     contentHandler(modifiedBestAttemptContent)
                     return
@@ -211,7 +221,7 @@ class EMUNNotificationServiceExtensionHandler {
                     fileSize = size
                 }
                 if expectAttachment {
-                    Euromsg.pushTrace("NSE download finished in \(elapsed)s. httpStatus: \(statusCode), contentType: \(mimeType.isEmpty ? "nil" : mimeType), fileSize: \(fileSize) bytes")
+                    Euromsg.pushTrace("NSE download finished in \(elapsedMs)ms. httpStatus: \(statusCode), contentType: \(mimeType.isEmpty ? "nil" : mimeType), fileSize: \(fileSize) bytes")
                 }
 
                 guard expectAttachment else {
@@ -219,27 +229,30 @@ class EMUNNotificationServiceExtensionHandler {
                     return
                 }
 
+                let responseDetails: [(String, String)] = [("httpStatus", "\(statusCode)"),
+                                                           ("contentType", mimeType.isEmpty ? "nil" : mimeType),
+                                                           ("bytes", "\(fileSize)")]
                 if statusCode >= 400 {
-                    Euromsg.pushError("NSE attachment download returned HTTP \(statusCode), URL: \(mediaUrl.absoluteString), push shown WITHOUT image")
+                    report(EMPushImageLogger.category(forHTTPStatus: statusCode), "download returned HTTP \(statusCode)", responseDetails)
                     contentHandler(modifiedBestAttemptContent)
                     return
                 }
                 guard !mimeType.isEmpty else {
-                    Euromsg.pushError("NSE response has no content-type, file type cannot be determined, URL: \(mediaUrl.absoluteString), push shown WITHOUT image")
+                    report(.content, "response has no content-type, file type cannot be determined", responseDetails)
                     contentHandler(modifiedBestAttemptContent)
                     return
                 }
                 let fileType = self.determineType(fileType: mimeType)
                 if fileType == ".tmp" {
-                    Euromsg.pushError("NSE unsupported content-type '\(mimeType)' (supported: image/jpeg, image/png, image/gif, video/mp4; WebP/octet-stream are NOT supported by iOS attachments), URL: \(mediaUrl.absoluteString), push shown WITHOUT image")
+                    report(.content, "unsupported content-type (supported: image/jpeg, image/png, image/gif, video/mp4)", responseDetails)
                     contentHandler(modifiedBestAttemptContent)
                     return
                 }
                 if fileSize > 10 * 1024 * 1024 {
-                    Euromsg.pushWarning("NSE downloaded file is \(fileSize) bytes, iOS attachment size limit (10MB for images) may reject it, URL: \(mediaUrl.absoluteString)")
+                    Euromsg.pushWarning("NSE downloaded file is \(fileSize) bytes, iOS attachment size limit (10MB for images) may reject it, URL: \(urlString)")
                 }
                 guard let temporaryLocation = temporaryLocation else {
-                    Euromsg.pushError("NSE download reported success but temporary file is missing, push shown WITHOUT image")
+                    report(.sdkDevice, "download reported success but temporary file is missing", responseDetails)
                     contentHandler(modifiedBestAttemptContent)
                     return
                 }
@@ -249,16 +262,23 @@ class EMUNNotificationServiceExtensionHandler {
                 do {
                     try FileManager.default.moveItem(at: temporaryLocation,
                                                      to: temporaryDirectory)
+                } catch {
+                    report(.sdkDevice, "downloaded file could not be moved", responseDetails + EMPushImageLogger.errorDetails(error))
+                    contentHandler(modifiedBestAttemptContent)
+                    return
+                }
+                do {
                     let attachment = try UNNotificationAttachment(identifier: "",
                                                                   url: temporaryDirectory, options: nil)
                     modifiedBestAttemptContent.attachments = [attachment]
                     Euromsg.pushTrace("NSE attachment created successfully (\(fileType), \(fileSize) bytes), contentHandler called WITH image")
                     contentHandler(modifiedBestAttemptContent)
                     if FileManager.default.fileExists(atPath: temporaryDirectory.path) {
-                        try FileManager.default.removeItem(at: temporaryDirectory)
+                        try? FileManager.default.removeItem(at: temporaryDirectory)
                     }
                 } catch {
-                    Euromsg.pushError("NSE attachment creation FAILED: \(error), contentType: \(mimeType), fileSize: \(fileSize) bytes, URL: \(mediaUrl.absoluteString), push shown WITHOUT image")
+                    report(EMPushImageLogger.category(forAttachmentError: error), "attachment could not be created",
+                           responseDetails + EMPushImageLogger.errorDetails(error))
                     contentHandler(modifiedBestAttemptContent)
                     return
                 }

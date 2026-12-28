@@ -48,6 +48,7 @@ public class EMNotificationCarousel: UIView {
     }
 
     public func didReceive(_ notification: UNNotification) {
+        EMPushImageLogger.startNetworkMonitor()
         Euromsg.pushTrace("Carousel content extension didReceive started")
         self.bestAttemptContent = (notification.request.content.mutableCopy() as? UNMutableNotificationContent)
         guard let userInfo = bestAttemptContent?.userInfo,
